@@ -184,6 +184,8 @@ struct flash_node_data {
 	struct regmap			*regmap;
 	struct led_classdev		cdev;
 	struct work_struct		work;
+	struct work_struct		set_work;
+	int				pending_brightness;
 	struct flash_regulator_data	*reg_data;
 	u16				max_current;
 	u16				prgm_current;
@@ -1892,19 +1894,16 @@ error_enable_gpio:
 	mutex_unlock(&led->flash_led_lock);
 }
 
-static void qpnp_flash_led_brightness_set(struct led_classdev *led_cdev,
+/*
+ * The LED core may call brightness_set in atomic context (led_trigger_event()
+ * holds a rwlock, e.g. msm_flash_off() via the camera flash trigger), so it
+ * must not sleep. Record the value and apply it from the ordered workqueue,
+ * where taking flash_led_lock is allowed.
+ */
+static void qpnp_flash_led_brightness_apply(struct flash_node_data *flash_node,
 						enum led_brightness value)
 {
-	struct flash_node_data *flash_node;
-	struct qpnp_flash_led *led;
-
-	flash_node = container_of(led_cdev, struct flash_node_data, cdev);
-	led = dev_get_drvdata(&flash_node->pdev->dev);
-
-	if (value < LED_OFF) {
-		pr_err("Invalid brightness value\n");
-		return;
-	}
+	struct qpnp_flash_led *led = dev_get_drvdata(&flash_node->pdev->dev);
 
 	mutex_lock(&led->flash_led_lock);
 	if (value > flash_node->cdev.max_brightness)
@@ -1942,6 +1941,33 @@ static void qpnp_flash_led_brightness_set(struct led_classdev *led_cdev,
 
 	mutex_unlock(&led->flash_led_lock);
 	queue_work(led->ordered_workq, &flash_node->work);
+}
+
+static void qpnp_flash_led_set_work(struct work_struct *work)
+{
+	struct flash_node_data *flash_node =
+		container_of(work, struct flash_node_data, set_work);
+
+	qpnp_flash_led_brightness_apply(flash_node,
+				READ_ONCE(flash_node->pending_brightness));
+}
+
+static void qpnp_flash_led_brightness_set(struct led_classdev *led_cdev,
+						enum led_brightness value)
+{
+	struct flash_node_data *flash_node;
+	struct qpnp_flash_led *led;
+
+	flash_node = container_of(led_cdev, struct flash_node_data, cdev);
+	led = dev_get_drvdata(&flash_node->pdev->dev);
+
+	if (value < LED_OFF) {
+		pr_err("Invalid brightness value\n");
+		return;
+	}
+
+	WRITE_ONCE(flash_node->pending_brightness, value);
+	queue_work(led->ordered_workq, &flash_node->set_work);
 }
 
 static int qpnp_flash_led_init_settings(struct qpnp_flash_led *led)
@@ -2598,6 +2624,7 @@ static int qpnp_flash_led_probe(struct platform_device *pdev)
 		led->flash_node[i].pdev = pdev;
 
 		INIT_WORK(&led->flash_node[i].work, qpnp_flash_led_work);
+		INIT_WORK(&led->flash_node[i].set_work, qpnp_flash_led_set_work);
 		rc = of_property_read_string(temp, "qcom,led-name",
 						&led->flash_node[i].cdev.name);
 		if (rc < 0) {
